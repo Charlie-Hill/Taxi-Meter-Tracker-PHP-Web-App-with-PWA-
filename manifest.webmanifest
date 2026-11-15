@@ -1,0 +1,23 @@
+{
+  "name": "Taxi Meter",
+  "short_name": "Taxi Meter",
+  "description": "Taxi meter, GPS speedometer, bookings and PDF receipts",
+  "id": "./",
+  "start_url": "./#/meter",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#0b0d10",
+  "theme_color": "#0b0d10",
+  "lang": "en-GB",
+  "categories": ["business", "travel", "navigation"],
+  "icons": [
+    { "src": "assets/icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "assets/icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "assets/icons/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ],
+  "shortcuts": [
+    { "name": "Jobs", "url": "./#/jobs" },
+    { "name": "Trips", "url": "./#/trips" }
+  ]
+}

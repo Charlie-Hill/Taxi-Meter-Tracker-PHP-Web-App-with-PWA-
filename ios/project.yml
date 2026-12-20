@@ -1,0 +1,65 @@
+# XcodeGen project:  brew install xcodegen && xcodegen && open TaxiMeter.xcodeproj
+name: TaxiMeter
+options:
+  bundleIdPrefix: dev.taximeter
+  deploymentTarget: { iOS: "18.0" }
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+    TARGETED_DEVICE_FAMILY: "1"
+    GENERATE_INFOPLIST_FILE: NO
+  configs:
+    Release:
+      SWIFT_OPTIMIZATION_LEVEL: -Osize
+targets:
+  TaxiMeter:
+    type: application
+    platform: iOS
+    sources: [App, Shared]
+    scheme: {}
+    dependencies:
+      - target: TaxiWidgets
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.taximeter.app
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        # The Simulator takes the CarPlay entitlement as is. A real iPhone needs Apple to grant it to your
+        # developer account first; once it has, uncomment the iphoneos line.
+        "CODE_SIGN_ENTITLEMENTS[sdk=iphonesimulator*]": App/CarPlay.entitlements
+        # "CODE_SIGN_ENTITLEMENTS[sdk=iphoneos*]": App/CarPlay.entitlements
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: Taxi Meter
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        UIBackgroundModes: [location]
+        NSSupportsLiveActivities: true
+        NSLocationWhenInUseUsageDescription: Measures the distance of each hire and shows your position to dispatch while you are on duty.
+        NSLocalNetworkUsageDescription: Connects to your taxi server when it is on the same network.
+        NSAppTransportSecurity: { NSAllowsLocalNetworking: true }
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: true
+          UISceneConfigurations:
+            CPTemplateApplicationSceneSessionRoleApplication:
+              - UISceneClassName: CPTemplateApplicationScene
+                UISceneConfigurationName: CarPlay
+                UISceneDelegateClassName: $(PRODUCT_MODULE_NAME).CarPlayScene
+  TaxiWidgets:
+    type: app-extension
+    platform: iOS
+    sources: [Widgets, Shared]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.taximeter.app.widgets
+    info:
+      path: Widgets/Info.plist
+      properties:
+        CFBundleDisplayName: Taxi Meter
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension: { NSExtensionPointIdentifier: com.apple.widgetkit-extension }

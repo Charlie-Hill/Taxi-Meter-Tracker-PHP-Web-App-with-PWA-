@@ -1,0 +1,407 @@
+// The one session object behind the phone screen, CarPlay, the Live Activity and Siri.
+// Connects GPS -> meter -> trip recording -> outbox, like assets/js/trip.js and app.js.
+import ActivityKit
+import Foundation
+import Observation
+
+@MainActor @Observable final class Model {
+    static let shared = Model()
+
+    private(set) var boot: Bootstrap?
+    private(set) var signedIn = API.shared.token != nil
+    private(set) var meter: Meter = Disk.load("meter") ?? Meter()
+    private(set) var fix: Fix?
+    private(set) var speed: Double?
+    private(set) var path: [[Double]] = Disk.load("track") ?? [] // [lat, lng] of the current trip
+    private(set) var openJobs: [Booking] = []
+    private(set) var myJobs: [Booking] = []
+    private(set) var duty = UserDefaults.standard.object(forKey: "duty") as? Bool ?? true
+    private(set) var nextTariff: Tariff? // chosen by hand before hiring
+    private(set) var gpsProblem: String?
+    var notice: String?                  // one-line result shown by whichever screen is visible
+
+    /// The CarPlay scene listens here; SwiftUI observes the properties directly.
+    @ObservationIgnored var onChange: () -> Void = {}
+    @ObservationIgnored var onNewJob: (Booking) -> Void = { _ in }
+    @ObservationIgnored var onNotice: (String) -> Void = { _ in }
+
+    @ObservationIgnored private let gps = GPS()
+    @ObservationIgnored private let outbox = Outbox()
+    @ObservationIgnored private var track = Track()
+    @ObservationIgnored private var pending: [[Double?]] = Disk.load("pending") ?? []
+    @ObservationIgnored private var lastRecorded: Fix?
+    @ObservationIgnored private var meterTimer: Timer?
+    @ObservationIgnored private var heartbeat: Timer?
+    @ObservationIgnored private var lastCommit = 0.0, lastTariffCheck = 0.0, lastFlush = 0.0
+    @ObservationIgnored private var jobsSignature = ""
+    @ObservationIgnored private var activity = Activity<MeterActivity>.activities.first
+
+    /// Screens currently in use: "phone", "car".
+    @ObservationIgnored private var screens: Set<String> = []
+
+    private init() {
+        if let raw: Data = Disk.load("boot") { useBoot(raw) }
+        gps.onFix = { [weak self] in self?.handle($0) }
+        gps.onProblem = { [weak self] in self?.gpsProblem = $0 }
+        API.shared.onAuthLost = { [weak self] in
+            guard let self, !self.meter.active else { return } // finish the trip first; the outbox keeps it safe
+            self.forgetLogin()
+            self.say("Your session has expired. Please sign in again.")
+        }
+        MeterCommand.run = { [weak self] in self?.command($0) ?? "" }
+    }
+
+    var km: Bool { boot?.config.distanceUnit == "km" }
+    var tariff: Tariff? { meter.status != .vacant ? meter.tariff : nextTariff ?? boot?.picker.pick(boot?.tariffs ?? []) }
+    var canChooseTariff: Bool { boot?.settings.allowTariffOverride == "1" && meter.status != .stopped }
+    var fare: Int { meter.status == .vacant ? tariff?.initialPence ?? 0 : meter.total }
+    var statusText: String { meter.status == .vacant ? "FOR HIRE" : meter.status.rawValue.uppercased() }
+    var speedText: String { speed.map { "\(Int(($0 * (km ? 3.6 : 2.236936)).rounded()))" } ?? "–" }
+    func dist(_ m: Double, dp: Int = 2) -> String { Format.dist(m, km: km, dp: dp) }
+    func jobDistance(_ b: Booking) -> String? {
+        guard let f = fix, let lat = b.pickup.lat, let lng = b.pickup.lng else { return nil }
+        return dist(metres(f.lat, f.lng, lat, lng), dp: 1) + " away"
+    }
+
+    // MARK: Session
+
+    func screen(_ name: String, visible: Bool) {
+        if visible { screens.insert(name) } else { screens.remove(name) }
+        retune()
+        if visible { beat(); Task { await refresh() } }
+    }
+
+    func signIn(server: String, email: String, password: String) async throws {
+        API.shared.server = API.cleanServer(server)
+        let login: Login = try await API.shared.post("auth.login", ["email": email, "password": password])
+        API.shared.setToken(login.token)
+        do { try await loadBoot() } catch { API.shared.setToken(nil); throw error }
+        signedIn = true
+        retune()
+        beat()
+    }
+
+    func signOut() {
+        guard meter.status == .vacant, outbox.count == 0 else { return say("Finish and sync the current trip first.") }
+        Task {
+            _ = try? await API.shared.send("auth.logout", body: Data("{}".utf8))
+            forgetLogin()
+        }
+    }
+
+    private func forgetLogin() {
+        API.shared.setToken(nil)
+        signedIn = false
+        openJobs = []; myJobs = []; jobsSignature = ""
+        retune()
+        onChange()
+    }
+
+    private func loadBoot() async throws {
+        let raw = try await API.shared.send("bootstrap", body: nil)
+        let _: Bootstrap = try API.decode(raw)
+        useBoot(raw)
+        Disk.save(raw, "boot") // lets the meter start offline
+    }
+
+    private func useBoot(_ raw: Data) {
+        boot = try? API.decode(raw)
+        track.maxAcc = boot?.settings.gpsMaxAccuracy.flatMap(Double.init) ?? 50
+    }
+
+    private func refresh() async {
+        guard signedIn else { return }
+        try? await loadBoot()
+        await loadJobs()
+        onChange()
+    }
+
+    func setDuty(_ on: Bool) {
+        duty = on
+        UserDefaults.standard.set(on, forKey: "duty")
+        retune()
+        beat()
+        onChange()
+    }
+
+    /// Runs GPS and timers only as hard as the current state needs.
+    private func retune() {
+        let wanted = signedIn && (duty || meter.status != .vacant || !screens.isEmpty)
+        gps.set(!wanted ? .off : meter.active ? .hired : .waiting)
+        if meter.active, meterTimer == nil {
+            meterTimer = .scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.tick() } }
+        } else if !meter.active {
+            meterTimer?.invalidate()
+            meterTimer = nil
+        }
+        if wanted, heartbeat == nil {
+            heartbeat = .scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.beat() } }
+            heartbeat?.tolerance = 3
+        } else if !wanted {
+            heartbeat?.invalidate()
+            heartbeat = nil
+        }
+    }
+
+    /// Position and status for dispatch; the reply says whether the job lists have changed.
+    private func beat() {
+        outbox.flush()
+        guard signedIn else { return }
+        let f = duty ? currentFix : nil
+        let status = meter.status != .vacant ? "busy" : duty ? "available" : "offline"
+        Task {
+            guard let p: Ping = try? await API.shared.post("driver.ping", [
+                "status": status, "lat": f?.lat, "lng": f?.lng, "heading": f?.heading, "speed": f.flatMap { _ in speed }, "acc": f?.acc,
+            ]) else { return }
+            let signature = "\(p.openJobs)|\(p.newestOpenId ?? 0)|\(p.mySig)"
+            guard signature != jobsSignature else { return }
+            jobsSignature = signature
+            await loadJobs()
+            let seen = UserDefaults.standard.integer(forKey: "seenJob")
+            if let newest = p.newestOpenId, newest > seen {
+                UserDefaults.standard.set(newest, forKey: "seenJob")
+                if seen > 0, duty, let job = openJobs.first(where: { $0.id == newest }) { onNewJob(job) }
+            }
+        }
+    }
+
+    func say(_ text: String) { notice = text; onNotice(text) }
+
+    // MARK: GPS
+
+    /// While waiting, fixes only arrive after moving 10 m, so an older one still says where the car is.
+    private var currentFix: Fix? { fix.flatMap { nowMs() - $0.ts < 600_000 ? $0 : nil } }
+
+    private func handle(_ f: Fix) {
+        let event = track.handle(f)
+        fix = f
+        speed = track.speed
+        guard meter.status == .hired else { return }
+        switch event {
+        case .none: break
+        case .move(let d):
+            meter.addDistance(d)
+            record(f)
+        case .gap(let d, let from):
+            meter.addGap(d)
+            record(f, force: true)
+            if d > 300 { snapGap(d, from, f) }
+        }
+    }
+
+    /// Straight lines under-measure real roads: ask the router for the road distance.
+    private func snapGap(_ d: Double, _ a: Fix, _ b: Fix) {
+        let trip = meter.uuid
+        Task {
+            guard let r: RoadRoute = try? await API.shared.post("geo.route", ["points": [[a.lat, a.lng], [b.lat, b.lng]]]),
+                  r.distanceM > d, r.distanceM < d * 2.5, meter.uuid == trip else { return }
+            meter.addDistance(r.distanceM - d)
+        }
+    }
+
+    private func record(_ f: Fix, force: Bool = false) {
+        if !force, let l = lastRecorded, f.ts - l.ts < 3000, metres(l, f) < 30 { return }
+        lastRecorded = f
+        meter.seq += 1
+        func round(_ v: Double, _ p: Double) -> Double { (v * p).rounded() / p }
+        pending.append([Double(meter.seq), round(f.lat, 1e6), round(f.lng, 1e6), f.ts, f.speed.map { round($0, 10) }, f.acc.rounded()])
+        path.append([f.lat, f.lng])
+    }
+
+    private func flushPoints(force: Bool = false) {
+        guard let uuid = meter.uuid, !pending.isEmpty else { return }
+        guard force || pending.count >= 10 || nowMs() - lastFlush > 30_000 else { return }
+        outbox.add("trip.points", ["uuid": uuid, "points": pending.map { $0.map { $0 as Any? ?? NSNull() } }])
+        pending = []
+        lastFlush = nowMs()
+    }
+
+    // MARK: Meter
+
+    private func tick() {
+        let before = meter.fare, now = nowMs()
+        meter.tick(now)
+        if now - lastTariffCheck > 20_000 {
+            lastTariffCheck = now
+            if let boot, boot.settings.tariffMode == "auto", !meter.manualTariff, meter.status == .hired,
+               let t = boot.picker.pick(boot.tariffs), t.id != meter.tariff?.id {
+                meter.setTariff(t, now: now)
+                say("Tariff changed to \(t.name)")
+            }
+            flushPoints()
+        }
+        if meter.fare != before || now - lastCommit >= 10_000 { commit() }
+    }
+
+    /// Save to disk and refresh the Live Activity and CarPlay. Called on fare changes and at most every 10 s otherwise.
+    private func commit() {
+        lastCommit = nowMs()
+        Disk.save(meter, "meter")
+        Disk.save(pending, "pending")
+        Disk.save(path, "track")
+        updateActivity()
+        onChange()
+    }
+
+    private func command(_ c: MeterCommand) -> String {
+        switch c {
+        case .hire where meter.status == .vacant:
+            // iOS only lets GPS start while the app is on screen (phone or CarPlay); being on duty keeps it running.
+            guard gps.mode != .off else { return "Go on duty in Taxi Meter first." }
+            hire()
+        case .hire where meter.status == .paused: pauseOrResume()
+        case .pause where meter.active: pauseOrResume()
+        case .stop: stop()
+        default: break
+        }
+        return meter.status == .vacant ? "The meter is not running." : "\(statusText.capitalized), \(Format.money(fare))."
+    }
+
+    func hire(_ job: Booking? = nil) {
+        guard meter.status == .vacant else { return say("The meter is already running.") }
+        guard let t = tariff else { return say("No tariffs are set up.") }
+        let f = currentFix
+        var start = f.map { Meter.Place(lat: $0.lat, lng: $0.lng, address: job?.pickup.label) }
+        if start == nil, let lat = job?.pickup.lat, let lng = job?.pickup.lng { start = .init(lat: lat, lng: lng, address: job?.pickup.label) }
+        meter.hire(t, booking: job, start: start)
+        meter.manualTariff = nextTariff != nil
+        nextTariff = nil
+        pending = []; path = []; lastRecorded = nil
+        lastTariffCheck = nowMs(); lastFlush = nowMs()
+        track.resetAnchor()
+        if let f { record(f, force: true) }
+        outbox.add("trip.start", [
+            "uuid": meter.uuid, "started_at": meter.startedAt, "booking_id": job?.id, "vehicle_id": boot?.user.vehicleId,
+            "start_lat": start?.lat, "start_lng": start?.lng, "start_address": start?.address, "tariff_log": tariffLog,
+        ])
+        retune()
+        commit()
+        findAddresses()
+    }
+
+    func pauseOrResume() {
+        if meter.status == .hired { meter.pause() } else { meter.resume() }
+        retune()
+        commit()
+    }
+
+    func stop() {
+        guard meter.active else { return }
+        let f = currentFix
+        if let f, meter.status == .hired { record(f, force: true) }
+        meter.stop(end: f.map { .init(lat: $0.lat, lng: $0.lng) })
+        flushPoints(force: true)
+        retune()
+        commit()
+        findAddresses()
+    }
+
+    func choose(_ t: Tariff?) {
+        if meter.active { if let t { meter.setTariff(t, manual: true) } } else { nextTariff = t }
+        commit()
+    }
+
+    func addExtra(id: Int?, name: String, amount: Int, _ delta: Int) {
+        meter.addExtra(id: id, name: name, amount: amount, delta: delta)
+        commit()
+    }
+    func clearExtras() { meter.extras = []; commit() }
+    func quantity(_ id: Int) -> Int { meter.extras.first { $0.id == id }?.qty ?? 0 }
+
+    func finish(_ method: String, tip: Int = 0, email: String? = nil) {
+        guard meter.status == .stopped else { return }
+        flushPoints(force: true)
+        let m = meter, b = m.booking, total = m.total + tip
+        outbox.add("trip.finish", [
+            "uuid": m.uuid, "started_at": m.startedAt, "ended_at": m.endedAt, "booking_id": b?.id, "vehicle_id": boot?.user.vehicleId,
+            "start_lat": m.start?.lat, "start_lng": m.start?.lng, "start_address": m.start?.address,
+            "end_lat": m.end?.lat, "end_lng": m.end?.lng, "end_address": m.end?.address,
+            "distance_m": m.distance.rounded(), "duration_s": m.duration.rounded(), "waiting_s": m.waiting.rounded(),
+            "tariff_log": tariffLog, "fare_pence": m.fare, "min_fare_adj_pence": m.minFareAdj,
+            "extras": m.extras.map { ["name": $0.name, "amount": $0.amount, "qty": $0.qty] as [String: Any] },
+            "tip_pence": tip, "payment_method": method,
+            "passenger_name": b?.customerName, "passenger_email": email ?? b?.customerEmail, "passenger_phone": b?.customerPhone,
+        ]) { [weak self] result in
+            switch result {
+            case .success(let data):
+                let trip = (try? API.decode(data) as Finished)?.trip
+                self?.say("\(trip?.ref ?? "Trip") saved · \(Format.money(trip?.totalPence ?? total))")
+            case .failure(let e): self?.say("Could not save the trip: \(e.localizedDescription)")
+            }
+        }
+        reset()
+    }
+
+    func cancelTrip() {
+        outbox.add("trip.cancel", ["uuid": meter.uuid])
+        reset()
+    }
+
+    private func reset() {
+        meter = Meter()
+        pending = []; path = []; lastRecorded = nil
+        retune()
+        commit()
+    }
+
+    private var tariffLog: [[String: Any]] { meter.tariffLog.map { ["id": $0.id, "name": $0.name, "code": $0.code, "at": $0.at] } }
+
+    private func findAddresses() {
+        for end in [\Meter.start, \Meter.end] {
+            guard let p = meter[keyPath: end], p.address == nil else { continue }
+            let trip = meter.uuid
+            Task {
+                guard let a: Address = try? await API.shared.get("geo.reverse", ["lat": "\(p.lat)", "lng": "\(p.lng)"]), meter.uuid == trip else { return }
+                let postcode = a.postcode.flatMap { (a.sub ?? "").isEmpty || a.label.contains($0) ? nil : $0 }
+                meter[keyPath: end]?.address = [a.label, postcode].compactMap { $0 }.joined(separator: ", ")
+                commit()
+            }
+        }
+    }
+
+    // MARK: Jobs
+
+    func loadJobs() async {
+        guard signedIn else { return }
+        myJobs = await jobs("mine") ?? myJobs
+        openJobs = await jobs("open") ?? openJobs
+        onChange()
+    }
+    private func jobs(_ scope: String) async -> [Booking]? {
+        (try? await API.shared.get("booking.list", ["scope": scope]) as Items<Booking>)?.items
+    }
+
+    /// `status` is "accept" or a booking status such as "en_route".
+    func update(_ job: Booking, to status: String) {
+        Task {
+            do {
+                if status == "accept" { _ = try await API.shared.send("booking.accept", body: API.json(["id": job.id])) }
+                else { _ = try await API.shared.send("booking.status", body: API.json(["id": job.id, "status": status])) }
+            } catch { say(error.localizedDescription) }
+            await loadJobs()
+        }
+    }
+
+    // MARK: Live Activity (Lock Screen, Dynamic Island and, on iOS 26+, the CarPlay Dashboard)
+
+    private func updateActivity() {
+        guard meter.status != .vacant else {
+            guard activity != nil else { return }
+            activity = nil
+            Task { for a in Activity<MeterActivity>.activities { await a.end(nil, dismissalPolicy: .immediate) } }
+            return
+        }
+        let running = meter.status == .hired
+        let content = ActivityContent(
+            state: MeterActivity.ContentState(
+                status: statusText, fare: Format.pounds(meter.total), distance: dist(meter.distance), tariff: meter.tariff?.name ?? "",
+                clock: Format.clock(meter.duration),
+                runningSince: running ? Date(timeIntervalSince1970: ((nowMs() / 1000) - meter.duration).rounded()) : nil),
+            staleDate: running ? Date(timeIntervalSinceNow: 120) : nil)
+        if let activity {
+            Task { await activity.update(content) }
+        } else {
+            activity = try? Activity.request(attributes: MeterActivity(), content: content)
+        }
+    }
+}

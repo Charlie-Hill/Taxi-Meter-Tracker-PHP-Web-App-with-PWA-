@@ -102,7 +102,7 @@ The installer seeds three typical tariffs. **Change them to match your council's
 2. Upload the app folder to your server by FTP:
    - Include the hidden `.htaccess` files.
    - **Don't** upload a local `config.php`; the installer writes one for the server.
-   - `docs/` and `README.md` are optional.
+   - `docs/`, `ios/`, `.github/` and `README.md` aren't needed on the server.
 3. Make `data/` writable by the web server (e.g. `chown -R www-data data`, or chmod 775 over FTP).
 4. Visit `https://your-site/…/install.php` and enter:
    - your database details;
@@ -120,6 +120,8 @@ The site's `<Directory>` needs `AllowOverride All`, so that the bundled `.htacce
 1. Open the site in **Safari**, sign in, then tap **Share → Add to Home Screen**.
 2. Allow location access ("While Using" + Precise Location).
 3. Keep the app on screen during a hire. iOS pauses web apps in the background; the app keeps the screen awake to prevent this. If it's interrupted briefly, the meter catches up on the missed time and distance when it returns.
+
+There is also a small native app with CarPlay support, whose meter keeps running in the background: see [`ios/`](ios/README.md).
 
 To test on a desktop without driving, go to **More → App settings → GPS simulator**. It drives a saved route or a demo loop.
 
@@ -157,4 +159,5 @@ receipt.php                  Public receipt PDFs (secret link)
 api/                         JSON API: handlers/, lib/ (tariffs, PDF, mail, geo), schema.sql
 assets/                      CSS, JS modules, icons, Leaflet
 data/                        Cache and logs (writable, not web-accessible)
+ios/                         iPhone and CarPlay app (not needed on the server)
 ```

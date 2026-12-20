@@ -1,0 +1,38 @@
+# Builds the iPhone/CarPlay app without needing a Mac. Download TaxiMeter.ipa from the run's Artifacts,
+# then sign and install it from Windows with Sideloadly (see ios/README.md).
+name: iOS app
+on:
+  workflow_dispatch:
+  push:
+    paths: [ios/**, assets/js/meter.js, assets/js/tariff.js, assets/js/gps.js, .github/workflows/ios.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: ios
+    steps:
+      - uses: actions/checkout@v4
+      - name: Swift meter matches the web meter
+        run: |
+          mkdir -p build
+          node Tests/vectors.mjs > build/vectors.json
+          swiftc -O App/Core/*.swift Tests/main.swift -o build/check
+          build/check build/vectors.json
+      - name: Generate project
+        run: brew install xcodegen && xcodegen
+      - name: Build unsigned app
+        run: |
+          set -o pipefail
+          xcodebuild -project TaxiMeter.xcodeproj -scheme TaxiMeter -configuration Release \
+            -destination 'generic/platform=iOS' -derivedDataPath build/dd CODE_SIGNING_ALLOWED=NO build | grep -E 'error:|BUILD (SUCCEEDED|FAILED)'
+          mkdir -p build/Payload
+          cp -R build/dd/Build/Products/Release-iphoneos/TaxiMeter.app build/Payload/
+          cd build && zip -qry TaxiMeter.ipa Payload && ls -lh TaxiMeter.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TaxiMeter
+          path: ios/build/TaxiMeter.ipa

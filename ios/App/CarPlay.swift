@@ -184,7 +184,7 @@ import CarPlay
         } else if job.canStartMeter {
             out.append(button("Start meter", .confirm) {
                 $0.model.hire(job)
-                $0.tabs.selectTemplate($0.meterTab)
+                $0.tabs.select($0.meterTab)
                 $0.ui?.popToRootTemplate(animated: true, completion: nil)
             })
         }

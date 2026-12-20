@@ -32,7 +32,9 @@ import Observation
     @ObservationIgnored private var lastRecorded: Fix?
     @ObservationIgnored private var meterTimer: Timer?
     @ObservationIgnored private var heartbeat: Timer?
-    @ObservationIgnored private var lastCommit = 0.0, lastTariffCheck = 0.0, lastFlush = 0.0
+    @ObservationIgnored private var lastCommit = 0.0
+    @ObservationIgnored private var lastTariffCheck = 0.0
+    @ObservationIgnored private var lastFlush = 0.0
     @ObservationIgnored private var jobsSignature = ""
     @ObservationIgnored private var activity = Activity<MeterActivity>.activities.first
 

@@ -6,6 +6,7 @@ struct Fix: Equatable {
     var speed: Double?    // m/s, nil when unknown
     var heading: Double?
     var ts: Double        // epoch ms
+    var alt: Double? = nil
 }
 
 struct Track {

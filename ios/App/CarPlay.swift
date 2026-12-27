@@ -1,4 +1,4 @@
-// The CarPlay app: a Meter tab and a Jobs tab built from Apple's "driving task" templates.
+// The CarPlay app: Meter, Jobs and Routes tabs built from Apple's "driving task" templates.
 // CarPlay draws these itself, so the palette shows up in the icons and the Live Activity rather than the layout.
 import CarPlay
 
@@ -8,11 +8,13 @@ import CarPlay
     private weak var scene: CPTemplateApplicationScene?
     private let meterTab = CPInformationTemplate(title: "Taxi Meter", layout: .twoColumn, items: [], actions: [])
     private let jobsTab = CPListTemplate(title: "Jobs", sections: [])
-    private lazy var tabs = CPTabBarTemplate(templates: [meterTab, jobsTab])
-    private var extrasPage: CPListTemplate?
+    private let routesTab = CPListTemplate(title: "Routes", sections: [])
+    private lazy var tabs = CPTabBarTemplate(templates: [meterTab, jobsTab, routesTab])
+    private var choicesPage: CPListTemplate? // extras and tariffs
     private var jobPage: (job: Booking, template: CPInformationTemplate)?
     private var drawn = "", drawnAt = Date.distantPast
     private var drawnJobs: [Booking]?
+    private var drawnRoutes: [SavedRoute]?
 
     func templateApplicationScene(_ scene: CPTemplateApplicationScene, didConnect ui: CPInterfaceController) {
         self.ui = ui
@@ -23,19 +25,25 @@ import CarPlay
         jobsTab.tabImage = UIImage(systemName: "bell")
         jobsTab.emptyViewTitleVariants = ["No jobs right now"]
         jobsTab.emptyViewSubtitleVariants = ["New web bookings appear here."]
+        routesTab.tabTitle = "Routes"
+        routesTab.tabImage = UIImage(systemName: "star")
+        routesTab.emptyViewTitleVariants = ["No saved routes"]
+        routesTab.emptyViewSubtitleVariants = ["Save routes on your phone to open them here."]
         model.onChange = { [weak self] in self?.draw() }
         model.onNotice = { [weak self] in self?.alert($0) }
         model.onNewJob = { [weak self] in self?.offer($0) }
         draw(force: true)
         ui.setRootTemplate(tabs, animated: false, completion: nil)
         model.screen("car", visible: true)
+        if model.signedIn { Task { await model.loadRoutes() } }
     }
 
     func templateApplicationScene(_ scene: CPTemplateApplicationScene, didDisconnectInterfaceController ui: CPInterfaceController) {
         self.ui = nil
-        extrasPage = nil
+        choicesPage = nil
         jobPage = nil
         drawnJobs = nil
+        drawnRoutes = nil
         model.onChange = {}
         model.onNotice = { _ in }
         model.onNewJob = { _ in }
@@ -52,6 +60,7 @@ import CarPlay
             drawMeter()
         }
         drawJobs()
+        drawRoutes()
     }
 
     // MARK: Meter
@@ -84,11 +93,12 @@ import CarPlay
                 button("Hire", .confirm) { $0.model.hire() },
                 button(model.duty ? "Go off duty" : "Go on duty") { $0.model.setDuty(!$0.model.duty) },
             ]
+            if model.canChooseTariff { meterTab.actions.append(button("Tariff") { $0.showChoices("Tariff") }) }
         case .hired, .paused:
             meterTab.actions = [
                 button("Stop", .cancel) { $0.model.stop() },
                 button(m.status == .hired ? "Pause" : "Resume") { $0.model.pauseOrResume() },
-                button("Extras") { $0.showExtras() },
+                button(model.canChooseTariff ? "Extras, tariff" : "Extras") { $0.showChoices("Extras") },
             ]
         case .stopped:
             meterTab.actions = [
@@ -103,10 +113,23 @@ import CarPlay
         CPTextButton(title: title, textStyle: style) { [weak self] _ in if let self { action(self) } }
     }
 
-    private func showExtras() {
-        let page = CPListTemplate(title: "Extras", sections: [extrasSection()])
-        extrasPage = page
+    private func showChoices(_ title: String) {
+        let page = CPListTemplate(title: title, sections: choices())
+        choicesPage = page
         ui?.pushTemplate(page, animated: true, completion: nil)
+    }
+
+    /// Extras need a hire to go on; the tariff can be picked before or during one.
+    private func choices() -> [CPListSection] {
+        var out = model.meter.active ? [extrasSection()] : []
+        if model.canChooseTariff {
+            var rows = (model.boot?.tariffs ?? []).map { t in
+                row(t.name, t.summary(km: model.km), t.id == model.tariff?.id ? "checkmark.circle.fill" : "circle") { $0.model.choose(t); $0.redrawChoices() }
+            }
+            if !model.meter.active { rows.append(row("Automatic", "By time and date", "clock") { $0.model.choose(nil); $0.redrawChoices() }) }
+            out.append(CPListSection(items: rows, header: "Tariff", sectionIndexTitle: nil))
+        }
+        return out
     }
 
     private func extrasSection() -> CPListSection {
@@ -114,16 +137,16 @@ import CarPlay
             let n = model.quantity(x.id)
             return row(x.name, n > 0 ? "\(Format.money(x.amount)) × \(n)" : Format.money(x.amount), n > 0 ? "checkmark.circle.fill" : "plus.circle") {
                 $0.model.addExtra(id: x.id, name: x.name, amount: x.amount, 1)
-                $0.redrawExtras()
+                $0.redrawChoices()
             }
         }
         if !model.meter.extras.isEmpty {
-            rows.append(row("Remove all extras", nil, "trash") { $0.model.clearExtras(); $0.redrawExtras() })
+            rows.append(row("Remove all extras", nil, "trash") { $0.model.clearExtras(); $0.redrawChoices() })
         }
         return CPListSection(items: rows)
     }
 
-    private func redrawExtras() { extrasPage?.updateSections([extrasSection()]) }
+    private func redrawChoices() { choicesPage?.updateSections(choices()) }
 
     private func row(_ title: String, _ detail: String?, _ symbol: String, _ action: @escaping (CarPlayScene) -> Void) -> CPListItem {
         let taxi = UIColor(red: 1, green: 196 / 255, blue: 0, alpha: 1)
@@ -196,6 +219,21 @@ import CarPlay
             out.append(button("Call") { $0.open("tel:\(phone)") })
         }
         return Array(out.prefix(3))
+    }
+
+    // MARK: Routes
+
+    /// Saved routes open in Apple Maps, which does the guiding. Cars limit how many rows a list may have.
+    private func drawRoutes() {
+        guard drawnRoutes != model.routes else { return }
+        drawnRoutes = model.routes
+        let rows = model.routes.filter { $0.to.point != nil }.prefix(CPListTemplate.maximumItemCount).map { r in
+            let detail = ["to " + r.to.short, r.distanceM.map { model.dist($0, dp: 1) }, r.durationS.map(Format.duration)].compactMap { $0 }.joined(separator: " · ")
+            return row(r.name, detail, "location.fill") {
+                if let lat = r.to.lat, let lng = r.to.lng { $0.open("maps://?daddr=\(lat),\(lng)&dirflg=d") }
+            }
+        }
+        routesTab.updateSections([CPListSection(items: rows)])
     }
 
     private func open(_ link: String) {

@@ -39,14 +39,24 @@ struct StopIntent: LiveActivityIntent {
     }
 }
 
-/// Dark palette from assets/css/app.css.
+/// Palette from assets/css/app.css. The app follows its theme setting; the widgets are always dark.
 extension Color {
     init(hex: UInt32) {
         self.init(red: Double(hex >> 16 & 0xff) / 255, green: Double(hex >> 8 & 0xff) / 255, blue: Double(hex & 0xff) / 255)
     }
-    static let bg = Color(hex: 0x0b0d10), surface = Color(hex: 0x14171c), surface2 = Color(hex: 0x1b1f26), surface3 = Color(hex: 0x232831)
-    static let line = Color(hex: 0x2a303a), ink = Color(hex: 0xf2f4f7), muted = Color(hex: 0x8b93a1)
-    static let taxi = Color(hex: 0xffc400), ok = Color(hex: 0x2ecc71), bad = Color(hex: 0xff5a5f), info = Color(hex: 0x4da3ff)
+    private static let widget = Bundle.main.bundlePath.hasSuffix(".appex")
+    private static func theme(_ light: UInt32, _ dark: UInt32) -> Color {
+        if widget { return Color(hex: dark) }
+        let day = UIColor(Color(hex: light)), night = UIColor(Color(hex: dark))
+        return Color(UIColor { $0.userInterfaceStyle == .light ? day : night })
+    }
+    static let bg = theme(0xf4f5f7, 0x0b0d10), surface = theme(0xffffff, 0x14171c)
+    static let surface2 = theme(0xf3f4f6, 0x1b1f26), surface3 = theme(0xe8eaee, 0x232831)
+    static let line = theme(0xe2e5ea, 0x2a303a), ink = theme(0x111418, 0xf2f4f7), muted = theme(0x6b7380, 0x8b93a1)
+    static let ok = theme(0x138a4a, 0x2ecc71), bad = theme(0xd92d33, 0xff5a5f), info = theme(0x1f6fd1, 0x4da3ff)
+    static let taxi = Color(hex: 0xffc400), onTaxi = Color(hex: 0x141414)
+    static let fare = theme(0x111418, 0xffc400), bar = theme(0xc99700, 0xffc400)
+    static let link = theme(0x7a5c00, 0xffc400) // the yellow is unreadable as text on white
 
     static func status(_ s: String) -> Color { ["HIRED": bad, "PAUSED": info, "STOPPED": taxi][s] ?? ok }
 }
@@ -68,6 +78,6 @@ struct FareText: View {
     var body: some View {
         (Text("£").font(.system(size: size * 0.42, weight: .bold, design: .monospaced))
             + Text(fare).font(.system(size: size, weight: .bold, design: .monospaced)))
-            .foregroundStyle(Color.taxi).lineLimit(1).minimumScaleFactor(0.5)
+            .foregroundStyle(Color.fare).lineLimit(1).minimumScaleFactor(0.5)
     }
 }

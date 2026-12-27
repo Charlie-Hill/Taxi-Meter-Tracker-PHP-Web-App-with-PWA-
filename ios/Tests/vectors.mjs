@@ -1,7 +1,8 @@
 // Runs the web app's real meter, tariff and GPS code over made-up journeys and prints the results as JSON.
 // main.swift replays the same input through the Swift port and compares.   node Tests/vectors.mjs > vectors.json
 import { Meter } from '../../assets/js/meter.js';
-import { pickTariff, bankHolidays } from '../../assets/js/tariff.js';
+import { pickTariff, bankHolidays, estimateFare, describeTariff } from '../../assets/js/tariff.js';
+import { encodePolyline, decodePolyline, dur, poundsToPence, compass } from '../../assets/js/util.js';
 import { Gps } from '../../assets/js/gps.js';
 
 globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} };
@@ -81,4 +82,19 @@ const tracks = Array.from({ length: 20 }, () => {
   return { fixes, out: out.map(([kind, d, speed]) => ({ kind, d, speed })) };
 });
 
-console.log(JSON.stringify({ tariffs, meters, from, step, extra, picks, tracks }));
+const estimates = Array.from({ length: 2000 }, (_, i) => {
+  const d = int(0, 40000), s = int(0, 5000);
+  return [i % 4, d, s, estimateFare(tariffs[i % 4], d, s)];
+});
+const lines = Array.from({ length: 50 }, () => {
+  const text = encodePolyline(Array.from({ length: int(1, 60) }, () => [rnd() * 120 - 60, rnd() * 300 - 150]));
+  return { text, points: decodePolyline(text) };
+});
+const texts = {
+  summary: tariffs.flatMap(t => [describeTariff(t, 'mi'), describeTariff(t, 'km')]),
+  dur: [0, 5, 59, 90, 600, 3599, 3600, 5430, 90000].map(s => [String(s), dur(s)]),
+  pence: ['', 'abc', '3', '3.5', '£1,250.55', ' 0.29 ', '-2', '1.005'].map(s => [s, String(poundsToPence(s))]),
+  compass: Array.from({ length: 73 }, (_, i) => [String(i * 5), compass(i * 5)]),
+};
+
+console.log(JSON.stringify({ tariffs, meters, from, step, extra, picks, tracks, estimates, lines, texts }));

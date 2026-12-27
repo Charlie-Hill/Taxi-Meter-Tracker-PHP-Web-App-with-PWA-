@@ -121,7 +121,7 @@ The site's `<Directory>` needs `AllowOverride All`, so that the bundled `.htacce
 2. Allow location access ("While Using" + Precise Location).
 3. Keep the app on screen during a hire. iOS pauses web apps in the background; the app keeps the screen awake to prevent this. If it's interrupted briefly, the meter catches up on the missed time and distance when it returns.
 
-There is also a small native app with CarPlay support, whose meter keeps running in the background: see [`ios/`](ios/README.md).
+There is also a native iPhone app with the same features plus CarPlay, whose meter keeps running in the background: see [`ios/`](ios/README.md).
 
 To test on a desktop without driving, go to **More → App settings → GPS simulator**. It drives a saved route or a demo loop.
 

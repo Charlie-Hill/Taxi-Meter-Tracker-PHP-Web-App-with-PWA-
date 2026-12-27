@@ -14,9 +14,23 @@ struct Tariff: Codable, Equatable, Identifiable {
     var rules: [Rule]
     var priority: Int
     var isDefault: Bool
+    var active: Bool?, sort: Int? // only sent to the tariff editor
 
     /// Below this speed (m/s) the meter charges for time rather than distance.
     var changeSpeed: Double { incS > 0 ? Double(incM) / Double(incS) : 0 }
+
+    /// Steady-travel estimate in pence. Same model as estimateFare() in tariff.js and the server.
+    func estimate(metres: Double, seconds: Double) -> Int {
+        let step = Double(max(1, incM))
+        let over = metres + (incS > 0 ? step / Double(incS) : 0) * seconds * 0.15 - Double(initialM)
+        return max(initialPence + (over > 0 ? Int((over / step).rounded(.up)) * incPence : 0), minFarePence)
+    }
+
+    func summary(km: Bool) -> String {
+        func p(_ v: Int) -> String { v < 100 ? "\(v)p" : Format.money(v) }
+        let d = { (m: Int) in Format.dist(Double(m), km: km) }
+        return "\(p(initialPence)) first \(d(initialM)), then \(p(incPence)) per \(d(incM))" + (incS > 0 ? " or \(incS)s waiting" : "")
+    }
 }
 
 struct TariffPicker {

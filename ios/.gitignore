@@ -2,3 +2,9 @@
 *.xcodeproj
 Info.plist
 build/
+# Signing files
+*.p12
+*.pem
+*.cer
+*.mobileprovision
+*.certSigningRequest

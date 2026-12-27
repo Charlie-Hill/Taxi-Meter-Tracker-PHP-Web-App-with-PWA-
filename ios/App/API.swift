@@ -3,7 +3,7 @@ import Foundation
 import Security
 
 struct APIError: LocalizedError {
-    var message: String, status = 0
+    var message: String, status = 0, code: String? = nil
     var errorDescription: String? { message }
     /// Worth retrying: offline, server trouble, rate limited or signed out.
     var temporary: Bool { status == 0 || status >= 500 || status == 429 || status == 401 }
@@ -17,6 +17,7 @@ struct APIError: LocalizedError {
     }
     private(set) var token = Keychain.read()
     var onAuthLost: () -> Void = {}
+    var onReach: (Bool) -> Void = { _ in } // did the last request get through?
 
     func setToken(_ t: String?) { token = t; Keychain.write(t) }
 
@@ -37,8 +38,19 @@ struct APIError: LocalizedError {
         try Self.decode(await send(route, body: Self.json(body)))
     }
 
+    /// For writes whose reply isn't needed.
+    func post(_ route: String, _ body: [String: Any?]) async throws { _ = try await send(route, body: Self.json(body)) }
+
+    /// Saves a PDF or CSV to a temporary file, ready to share.
+    func download(_ route: String, _ query: [String: String], as name: String) async throws -> URL {
+        let data = try await send(route, query: query, body: nil)
+        let file = FileManager.default.temporaryDirectory.appending(path: name)
+        try data.write(to: file, options: .atomic)
+        return file
+    }
+
     private struct Envelope<T: Decodable>: Decodable { var data: T }
-    private struct Failure: Decodable { var error: String? }
+    private struct Failure: Decodable { var error: String?, code: String? }
 
     static func decode<T: Decodable>(_ data: Data) throws -> T {
         let d = JSONDecoder()
@@ -63,12 +75,17 @@ struct APIError: LocalizedError {
         }
         let data: Data, res: URLResponse
         do { (data, res) = try await URLSession.shared.data(for: req) }
-        catch { throw APIError(message: "You're offline or the server can't be reached.") }
+        catch {
+            if Task.isCancelled || (error as? URLError)?.code == .cancelled { throw CancellationError() }
+            onReach(false)
+            throw APIError(message: "You're offline or the server can't be reached.")
+        }
+        onReach(true)
         let status = (res as? HTTPURLResponse)?.statusCode ?? 0
         guard status == 200 else {
             if status == 401 && token != nil { onAuthLost() }
-            let message = (try? JSONDecoder().decode(Failure.self, from: data))?.error
-            throw APIError(message: message ?? "Server error (\(status))", status: status)
+            let failure = try? JSONDecoder().decode(Failure.self, from: data)
+            throw APIError(message: failure?.error ?? "Server error (\(status))", status: status, code: failure?.code)
         }
         return data
     }
@@ -77,7 +94,8 @@ struct APIError: LocalizedError {
 /// Trip writes are queued on disk and sent in order, so nothing is lost when signal drops.
 @MainActor final class Outbox {
     private struct Item: Codable { var id = UUID(); var route: String; var body: Data }
-    private var items: [Item] = Disk.load("outbox") ?? []
+    private var items: [Item] = Disk.load("outbox") ?? [] { didSet { onCount(items.count) } }
+    var onCount: (Int) -> Void = { _ in }
     private var waiting: [UUID: (Result<Data, Error>) -> Void] = [:]
     private var flushing = false
     var count: Int { items.count }
@@ -99,6 +117,7 @@ struct APIError: LocalizedError {
                 let result: Result<Data, Error>
                 do { result = .success(try await API.shared.send(item.route, body: item.body)) }
                 catch let e as APIError where e.temporary { return } // retried by the heartbeat
+                catch is CancellationError { return }
                 catch { result = .failure(error) }                   // rejected: drop it so the queue can't jam
                 items.removeFirst()
                 Disk.save(items, "outbox")
